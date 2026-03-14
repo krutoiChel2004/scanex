@@ -1,0 +1,11 @@
+services:
+  scanex:
+    build: .
+    container_name: scanex-bot
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      SUBSCRIBERS_FILE: /app/data/subscribers.json
+    volumes:
+      - ./data:/app/data
