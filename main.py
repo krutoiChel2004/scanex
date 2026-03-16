@@ -24,7 +24,7 @@ def _parse_int_env(name: str, default: int) -> int:
         return default
 
 
-def fetch_exchangers(url: str, timeout_seconds: int) -> set[str]:
+def fetch_exchangers(url: str, timeout_seconds: int) -> tuple[set[str], set[str]]:
     headers = {
         "User-Agent": (
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -41,15 +41,27 @@ def fetch_exchangers(url: str, timeout_seconds: int) -> set[str]:
         raise RuntimeError("Не удалось найти таблицу #content_table на странице")
 
     names: set[str] = set()
-    for name_cell in table.select("tbody tr td.bj .ca"):
+    disabled_names: set[str] = set()
+
+    for row in table.select("tbody tr"):
+        name_cell = row.select_one("td.bj .ca")
+        status_cell = row.select_one("td.bj.bp")
+        if name_cell is None or status_cell is None:
+            continue
+
         name = name_cell.get_text(strip=True)
-        if name:
-            names.add(name)
+        status = status_cell.get_text(strip=True).lower()
+        if not name:
+            continue
+
+        names.add(name)
+        if "отключен" in status:
+            disabled_names.add(name)
 
     if not names:
         raise RuntimeError("Список обменников пустой — возможно изменилась структура страницы")
 
-    return names
+    return names, disabled_names
 
 
 def format_ts() -> str:
@@ -228,10 +240,18 @@ def poll_telegram_updates(
             time.sleep(5)
 
 
-def build_change_message(appeared: list[str], disappeared: list[str], total_count: int) -> str:
+def build_change_message(
+    appeared: list[str],
+    disappeared: list[str],
+    disabled_added: list[str],
+    disabled_removed: list[str],
+    total_count: int,
+    disabled_total: int,
+) -> str:
     lines = [
         "🔔 Изменения на BestChange",
         f"Всего обменников сейчас: {total_count}",
+        f"Отключенных сейчас: {disabled_total}",
         "",
     ]
 
@@ -243,6 +263,16 @@ def build_change_message(appeared: list[str], disappeared: list[str], total_coun
     if disappeared:
         lines.append(f"Пропали ({len(disappeared)}):")
         lines.extend(f"- {name}" for name in disappeared)
+        lines.append("")
+
+    if disabled_added:
+        lines.append(f"Стали отключены ({len(disabled_added)}):")
+        lines.extend(f"⛔ {name}" for name in disabled_added)
+        lines.append("")
+
+    if disabled_removed:
+        lines.append(f"Больше не отключены ({len(disabled_removed)}):")
+        lines.extend(f"✅ {name}" for name in disabled_removed)
 
     return "\n".join(lines).strip()
 
@@ -267,8 +297,24 @@ def chunk_lines(lines: list[str], max_len: int = 3500) -> list[str]:
     return chunks
 
 
-def build_change_messages(appeared: list[str], disappeared: list[str], total_count: int) -> list[str]:
-    messages: list[str] = [build_change_message(appeared, disappeared, total_count)]
+def build_change_messages(
+    appeared: list[str],
+    disappeared: list[str],
+    disabled_added: list[str],
+    disabled_removed: list[str],
+    total_count: int,
+    disabled_total: int,
+) -> list[str]:
+    messages: list[str] = [
+        build_change_message(
+            appeared=appeared,
+            disappeared=disappeared,
+            disabled_added=disabled_added,
+            disabled_removed=disabled_removed,
+            total_count=total_count,
+            disabled_total=disabled_total,
+        )
+    ]
 
     if appeared:
         appeared_lines = [f"Появились ({len(appeared)}):", *[f"+ {name}" for name in appeared]]
@@ -280,6 +326,20 @@ def build_change_messages(appeared: list[str], disappeared: list[str], total_cou
             *[f"- {name}" for name in disappeared],
         ]
         messages.extend(chunk_lines(disappeared_lines))
+
+    if disabled_added:
+        disabled_added_lines = [
+            f"Стали отключены ({len(disabled_added)}):",
+            *[f"⛔ {name}" for name in disabled_added],
+        ]
+        messages.extend(chunk_lines(disabled_added_lines))
+
+    if disabled_removed:
+        disabled_removed_lines = [
+            f"Больше не отключены ({len(disabled_removed)}):",
+            *[f"✅ {name}" for name in disabled_removed],
+        ]
+        messages.extend(chunk_lines(disabled_removed_lines))
 
     return messages
 
@@ -354,18 +414,23 @@ def main() -> None:
     _log("Бот запущен. Добавь его в чат и отправь /subscribe")
 
     previous: set[str] | None = None
+    previous_disabled: set[str] | None = None
 
     while True:
         try:
-            current = fetch_exchangers(url=url, timeout_seconds=timeout_seconds)
+            current, current_disabled = fetch_exchangers(url=url, timeout_seconds=timeout_seconds)
             if previous is None:
                 _log(f"Первый снимок: найдено {len(current)} обменников")
+                _log(f"Отключенных: {len(current_disabled)}")
             else:
                 appeared = sorted(current - previous)
                 disappeared = sorted(previous - current)
+                prev_disabled = previous_disabled or set()
+                disabled_added = sorted(current_disabled - prev_disabled)
+                disabled_removed = sorted(prev_disabled - current_disabled)
 
-                if not appeared and not disappeared:
-                    _log(f"Изменений нет. Всего: {len(current)}")
+                if not appeared and not disappeared and not disabled_added and not disabled_removed:
+                    _log(f"Изменений нет. Всего: {len(current)}, отключенных: {len(current_disabled)}")
                 else:
                     _log("Изменения списка обменников:")
                     if appeared:
@@ -376,13 +441,24 @@ def main() -> None:
                         print(f"Пропали ({len(disappeared)}):")
                         for name in disappeared:
                             print(f"    - {name}")
+                    if disabled_added:
+                        print(f"Стали отключены ({len(disabled_added)}):")
+                        for name in disabled_added:
+                            print(f"    ⛔ {name}")
+                    if disabled_removed:
+                        print(f"Больше не отключены ({len(disabled_removed)}):")
+                        for name in disabled_removed:
+                            print(f"    ✅ {name}")
 
                     notify_subscribers(
                         token=token,
                         texts=build_change_messages(
                             appeared=appeared,
                             disappeared=disappeared,
+                            disabled_added=disabled_added,
+                            disabled_removed=disabled_removed,
                             total_count=len(current),
+                            disabled_total=len(current_disabled),
                         ),
                         subscribers=subscribers,
                         subscribers_path=subscribers_path,
@@ -391,6 +467,7 @@ def main() -> None:
                     )
 
             previous = current
+            previous_disabled = current_disabled
         except requests.RequestException as exc:
             _log(f"Ошибка запроса: {exc}")
         except Exception as exc:
